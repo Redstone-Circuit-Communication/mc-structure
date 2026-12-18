@@ -1,10 +1,11 @@
-//! Bedrock `.mcstructure`: uncompressed little-endian NBT.
+//! Bedrock `.mcstructure`: little-endian NBT. Files saved since Bedrock 1.26 may wrap the inner structure compound in zlib.
 //!
 //! ```text
+//! compression: Int                         optional; 1 means structure is a zlib-compressed NBT ByteArray
 //! format_version: Int                       1 or 2 (both occur in practice)
 //! size: List<Int>[3]
 //! structure_world_origin: List<Int>[3]      world position at the time of export
-//! structure:
+//! structure: Compound (legacy) | ByteArray (when compression = 1)
 //!   block_indices: List<…>[1 or 2]          one integer sequence per layer, length = x·y·z; -1 means an empty cell
 //!                                           a List<Int> in format_version 1, an IntArray in 2 (observed)
 //!                                           layer 0 holds the main blocks, layer 1 the waterlogging layer
@@ -17,6 +18,8 @@
 //! Linear index layout: z varies fastest, then y, then x: `i = x·(sy·sz) + y·sz + z`.
 //! (Check: in the fixture, the block entity of cell `"167"` records the world position (-12,115,193) and the structure origin
 //! is (-12,104,180); 167 unfolds to exactly (0,11,13).)
+
+use std::io::Read;
 
 use crate::nbt::{self, Compound, Endian, Tag};
 use crate::{Block, BlockEntity, BlockState, Edition, Error, Format, Limits, StateValue, Structure};
@@ -79,12 +82,41 @@ fn palette(st: &Compound) -> Result<Vec<BlockState>, Error> {
     Ok(out)
 }
 
+fn compressed_structure(root: &Compound, limits: &Limits) -> Result<Option<Compound>, Error> {
+    let Some(compression) = root.get("compression") else { return Ok(None) };
+    let compression = compression.as_i32().ok_or_else(|| Error::invalid("compression", "expected an integer"))?;
+    if compression != 1 {
+        return Err(Error::invalid("compression", format!("unsupported compression type {compression}")));
+    }
+    let bytes = match root.get("structure") {
+        Some(Tag::ByteArray(bytes)) => bytes.iter().map(|b| u8::from_ne_bytes(b.to_ne_bytes())).collect::<Vec<_>>(),
+        Some(other) => return Err(Error::invalid("structure", format!("expected a compressed ByteArray, found {}", other.type_name()))),
+        None => return Err(Error::invalid("structure", "missing compressed payload")),
+    };
+    let mut inflated = Vec::new();
+    flate2::read::ZlibDecoder::new(bytes.as_slice())
+        .take(limits.max_inflated.saturating_add(1))
+        .read_to_end(&mut inflated)
+        .map_err(|e| Error::Inflate(e.to_string()))?;
+    if inflated.len() as u64 > limits.max_inflated {
+        return Err(Error::TooLarge(format!("decompressed size exceeds {} bytes", limits.max_inflated)));
+    }
+    let (_, inner) = nbt::read(&inflated, Endian::Little, limits)?;
+    Ok(Some(inner))
+}
+
 pub(crate) fn parse(bytes: &[u8], limits: &Limits) -> Result<Structure, Error> {
-    let (_, root) = nbt::read(bytes, Endian::Little, limits)?;
-    let format_version = root.get("format_version").and_then(Tag::as_i32).ok_or_else(|| Error::invalid("format_version", "missing or not an integer"))?;
-    let size = size_of(&root, "size", limits)?;
-    let origin = ints3(&root, "structure_world_origin")?;
-    let st = root.get("structure").and_then(Tag::as_compound).ok_or_else(|| Error::invalid("structure", "missing"))?;
+    let (_, outer) = nbt::read(bytes, Endian::Little, limits)?;
+    // Since Bedrock 1.26, compression=1 wraps the structure compound as zlib-compressed NBT in a ByteArray.
+    // Older files keep the compound directly in the root.
+    let decoded = compressed_structure(&outer, limits)?;
+    let format_version = outer.get("format_version").and_then(Tag::as_i32).ok_or_else(|| Error::invalid("format_version", "missing or not an integer"))?;
+    let size = size_of(&outer, "size", limits)?;
+    let origin = ints3(&outer, "structure_world_origin")?;
+    let st = match decoded.as_ref() {
+        Some(inner) => inner,
+        None => outer.get("structure").and_then(Tag::as_compound).ok_or_else(|| Error::invalid("structure", "missing"))?,
+    };
     let palette = palette(st)?;
 
     let [sx, sy, sz] = size;

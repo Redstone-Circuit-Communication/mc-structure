@@ -100,3 +100,17 @@ fn truncated_real_file_fails_with_position() {
     let msg = e.to_string();
     assert!(msg.contains("offset"), "{msg}");
 }
+
+#[test]
+fn bedrock_1_26_compressed_structure_payload() {
+    let s = load("bedrock_1_26_60.mcstructure");
+    assert_eq!(s.edition, Edition::Bedrock);
+    assert_eq!(s.format_version, 2);
+    assert_eq!(s.size, [6, 5, 3]);
+    assert_eq!(s.origin, Some([-38, 70, -147]));
+    assert_eq!(s.palette.len(), 27);
+    assert_eq!(s.block_count(), 57);
+    assert_eq!(s.block_entities.len(), 15);
+    assert_eq!(hex::encode(s.digest()), "cf2fa71373fb3e3c40c944130fa0d75eca4e83426082c7eed3724cb5631b9199");
+    assert_eq!(s.blocks.first().map(|b| b.pos), Some([0, 0, 0]));
+}

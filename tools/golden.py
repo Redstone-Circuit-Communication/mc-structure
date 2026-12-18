@@ -1,6 +1,6 @@
 """Computes golden values with the reference reader; the Rust tests assert the same values. Normalization follows
 mc-structure's Structure::digest."""
-import hashlib, json, sys
+import hashlib, json, sys, zlib
 import nbt_le
 EMPTY={'minecraft:air','minecraft:cave_air','minecraft:void_air','minecraft:structure_void'}
 def state_str(name, states):
@@ -12,8 +12,14 @@ def state_str(name, states):
     return f"{name}[{','.join(parts)}]"
 def bedrock(path):
     b=open(path,'rb').read(); _,root,_,_=nbt_le.read(b); r=root[1]
-    size=[x[1] for x in r['size'][1]]; origin=[x[1] for x in r['structure_world_origin'][1]]
-    st=r['structure'][1]; layers=st['block_indices'][1]
+    size=[x[1] for x in r['size'][1]]; origin=[x[1] for x in r.get('structure_world_origin', ('', []))[1]]
+    if 'compression' in r:
+        if r['compression'][1] != 1: raise ValueError(f'unsupported compression {r["compression"][1]}')
+        _,payload,_,_=nbt_le.read(zlib.decompress(bytes(r['structure'][1])))
+        st=payload[1]
+    else:
+        st=r['structure'][1]
+    layers=st['block_indices'][1]
     def layer(t):
         k,v=t
         return v if k=='ints' else [x[1] for x in v]
